@@ -38,9 +38,11 @@ jobs:
           opener = urllib.request.build_opener(NoRedirect())
           base = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/thermoyar-v64-release/"
           outcomes = {}
-          for label in ("deployments", "settings"):
+          version_list = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/workers/thermoyar-v64-release/versions?per_page=100"
+          endpoints = {"deployments": base + "deployments", "settings": base + "settings", "version list": version_list}
+          for label, url in endpoints.items():
               try:
-                  request = urllib.request.Request(base + label, method="GET", headers={
+                  request = urllib.request.Request(url, method="GET", headers={
                       "Authorization": "Bearer " + token,
                       "Accept": "application/json",
                   })
@@ -55,19 +57,54 @@ jobs:
                   print(f"{label}: Cloudflare returned HTTP {error.code}.")
               except (OSError, ValueError):
                   print(f"{label}: read failed without a usable API response.")
-          if set(outcomes) != {"deployments", "settings"}:
+          if set(outcomes) != set(endpoints):
               sys.exit("Read access could not be verified. No changes were made.")
           result = outcomes["deployments"]
           deployments = result.get("deployments", []) if isinstance(result, dict) else []
           if not deployments:
               sys.exit("The deployment response did not contain a current deployment. No changes were made.")
           versions = deployments[0].get("versions", [])
-          matched = any(
-              str(v.get("version_id", "")).startswith("013cc272") and v.get("percentage") == 100
-              for v in versions
+          matched = (
+              isinstance(versions, list) and len(versions) == 1
+              and isinstance(versions[0], dict)
+              and re.fullmatch(r"[a-fA-F0-9-]{36}", str(versions[0].get("version_id", ""))) is not None
+              and versions[0]["version_id"].startswith("013cc272")
+              and versions[0].get("percentage") == 100
           )
           print("Previously observed active version still matches: " + ("yes" if matched else "no"))
           if not matched:
               sys.exit("Active version needs to be rechecked before any release.")
-          print("Read-only verification complete; write access was not tested. No site changes.")
+          active_id = versions[0]["version_id"]
+          listed = outcomes["version list"]
+          if isinstance(listed, dict):
+              listed = listed.get("items", listed.get("versions"))
+          if not isinstance(listed, list):
+              sys.exit("Version list format did not permit verification.")
+          entry = next((v for v in listed[:100] if isinstance(v, dict) and v.get("id") == active_id), None)
+          print("Active version in first 100 returned versions:", "yes" if entry is not None else "not confirmed")
+          if entry is None:
+              sys.exit("Potential rollback target not confirmed; no changes made.")
+          settings = outcomes["settings"]
+          if not isinstance(settings, dict):
+              sys.exit("Worker configuration format did not permit verification.")
+          def report_date(label, raw):
+              print(label + ":", raw[:10] if isinstance(raw, str) and re.fullmatch(r"20\d\d-\d\d-\d\d(?:T\d\d:\d\d:\d\dZ)?", raw) else "not reported")
+          report_date("Active version compatibility date", entry.get("compatibility_date"))
+          report_date("Worker settings compatibility date", settings.get("compatibility_date"))
+          bindings = entry.get("bindings", settings.get("bindings"))
+          if isinstance(bindings, list):
+              print("Bindings count:", len(bindings))
+              print("Non-asset binding present:", "yes" if any(not isinstance(b, dict) or b.get("type") != "assets" for b in bindings) else "no")
+          else:
+              print("Bindings count: not reported")
+          assets = entry.get("assets", settings.get("assets"))
+          config = assets.get("config", {}) if isinstance(assets, dict) else {}
+          if not isinstance(config, dict):
+              config = {}
+          html = config.get("html_handling")
+          not_found = config.get("not_found_handling")
+          print("Static HTML routing:", html if isinstance(html, str) and html in {"auto-trailing-slash", "force-trailing-slash", "drop-trailing-slash", "none"} else "not reported")
+          print("Static missing-path mode:", not_found if isinstance(not_found, str) and not_found in {"none", "404-page", "single-page-application"} else "not reported")
+          print("Worker-first routing:", "enabled" if config.get("run_worker_first") else ("disabled" if "run_worker_first" in config else "not reported"))
+          print("Read-only verification complete; write access and rollback were not tested. No site changes.")
           PY
