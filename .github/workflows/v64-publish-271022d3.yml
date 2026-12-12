@@ -1,0 +1,189 @@
+name: Publish ThermoYar 271022d3 to live site
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: thermoyar-v64-version-only-r2
+  cancel-in-progress: false
+jobs:
+  publish-exact-version:
+    if: github.ref == 'refs/heads/production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: thermoyar-production
+    steps:
+      - name: Transfer 100 percent traffic to approved version only
+        shell: bash
+        env:
+          CF_TOKEN: ${{ secrets.FARZAD }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          import uuid
+
+          WORKER = "thermoyar-v64-release"
+          OLD = "013cc272"
+          NEW = "271022d3"
+          DPL = f"scripts/{WORKER}/deployments"
+          VERS = f"workers/{WORKER}/versions"
+
+          class Stop(Exception):
+              pass
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def exact_uuid(value):
+              try:
+                  return isinstance(value, str) and str(uuid.UUID(value)) == value
+              except ValueError:
+                  return False
+
+          def traffic(read):
+              data = read(DPL).get("deployments")
+              if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+                  raise Stop("No active deployment was confirmed.")
+              vs = data[0].get("versions")
+              if not isinstance(vs, list) or len(vs) != 1 or not isinstance(vs[0], dict):
+                  raise Stop("The deployment is not a single confirmed version.")
+              v = vs[0].get("version_id")
+              if not exact_uuid(v) or vs[0].get("percentage") != 100:
+                  raise Stop("The active version is not confirmed at 100%.")
+              return v
+
+          def release(read, post, pause=time.sleep):
+              w = read(f"workers/{WORKER}")
+              s = w.get("subdomain", {})
+              if w.get("name") != WORKER or not isinstance(s, dict) or s.get("previews_enabled") is not False:
+                  raise Stop("The target Worker and unchanged public Version URL setting were not confirmed.")
+              active = traffic(read)
+              v = read(VERS + "/latest")
+              target = v.get("id")
+              a = v.get("annotations")
+              tag = a.get("workers/tag", a.get("workers_tag")) if isinstance(a, dict) else None
+              if not exact_uuid(target) or not target.startswith(NEW) or tag != "thermoyar-approved-r2":
+                  raise Stop("The exact approved staged version or its release tag was not confirmed.")
+              versions = read(VERS + "?per_page=100", list_ok=True)
+              if isinstance(versions, dict):
+                  versions = versions.get("items", versions.get("versions"))
+              if not isinstance(versions, list):
+                  raise Stop("The retained version list was unavailable.")
+              entries = [x.get("id") for x in versions[:100] if isinstance(x, dict)]
+              previous = [x for x in entries if exact_uuid(x) and x.startswith(OLD)]
+              if len(previous) != 1 or target not in entries:
+                  raise Stop("Both exact versions were not found in the retained list.")
+              if active == target:
+                  print("Approved version 271022d3 already serves 100%; no new deployment was made.")
+                  return
+              if active != previous[0]:
+                  raise Stop("The active traffic has changed since approval; no deployment sent.")
+              if traffic(read) != active:
+                  raise Stop("Traffic changed during preflight; no deployment sent.")
+              print("Preflight passed; previous version retained for a separate rollback if needed.", flush=True)
+              unknown = False
+              try:
+                  post(DPL, {"strategy": "percentage", "versions": [{"version_id": target, "percentage": 100}]})
+              except Stop:
+                  unknown = True
+                  print("Deployment request not confirmed by the response; checking actual active traffic without retry.", flush=True)
+              for i in range(5):
+                  if i:
+                      pause(3)
+                  try:
+                      if traffic(read) == target:
+                          print("Verified: approved version 271022d3 receives 100%; previous 013cc272 remains retained.")
+                          return
+                  except Stop:
+                      pass
+              raise Stop("Target traffic was not confirmed; inspect Cloudflare before any further action." if unknown else
+                         "Cloudflare accepted the request but active traffic could not yet be verified; do not retry.")
+
+          def main():
+              account, token = os.environ.get("CF_ACCOUNT", ""), os.environ.get("CF_TOKEN", "")
+              if not re.fullmatch(r"[a-fA-F0-9]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
+                  raise Stop("Protected Cloudflare configuration missing.")
+              base = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/"
+              conn = urllib.request.build_opener(NoRedirect())
+              def inquire(path, body=None, list_ok=False):
+                  data = json.dumps(body).encode() if body is not None else None
+                  req = urllib.request.Request(base + path, data=data, method="POST" if data is not None else "GET",
+                      headers={"Authorization":"Bearer " + token, "Accept":"application/json","Content-Type":"application/json"})
+                  try:
+                      with conn.open(req, timeout=16) as res:
+                          raw = res.read(2_000_001)
+                      if len(raw) > 2_000_000:
+                          raise Stop("Unexpected Cloudflare response size.")
+                      response = json.loads(raw)
+                  except urllib.error.HTTPError as error:
+                      raise Stop(f"Cloudflare API returned HTTP {error.code}.") from None
+                  except (OSError, ValueError):
+                      raise Stop("Cloudflare API reply unavailable.") from None
+                  result = response.get("result") if isinstance(response,dict) and response.get("success") is True else None
+                  if not isinstance(result,dict) and not (list_ok and isinstance(result,list)):
+                      raise Stop("Cloudflare reply did not confirm the requested operation.")
+                  return result
+              release(lambda path, list_ok=False: inquire(path, list_ok=list_ok),
+                      lambda path, body: inquire(path, body))
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Stop as e:
+                  sys.exit(str(e))
+          PY
+      - name: Verify the public domain without credentials
+        shell: bash
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import hashlib, sys, time, urllib.request, urllib.error
+          from concurrent.futures import ThreadPoolExecutor
+
+          hashes = {
+              "/": "fcd8b3809bace6fe615130eb6378d64ebcc7fbc059d83f7f9104953879b1a43a",
+              "/errors": "13279beeb19971a751ccee1cef7437a1a340558488f6cee0e46918503945e14e",
+              "/buying-guide": "9cf6df94af2b18a50f37dd19e774c8759461c07f725f18b37feec867cb96fb38",
+              "/error-guide": "ddb4abe9394fa35f12ae82e70e2c3a8634f55a7103611822f033ca0aba17b520",
+              "/sitemap.xml": "4b6907ca465c20d039feb5ffbd51e0f088df0448e8b429975b1f57fcfecf6959",
+              "/assets/error-guide.css": "e39f3e9c4b8ffe58184fd8ef36e42309c6ec999108e515cbe63090ca84bd4be9",
+              "/assets/guide-finder.js": "e6511edc8195b27cdfe25ce5e1159437eab0f377edc60c171c8ef48b448d110a",
+              "/assets/error-pilot-contact.js": "8ee69e76d373efc214d3d3882ed30e3e90f52775c4dcbbdb7453c9734cd2b6f0"
+          }
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def check(entry):
+              path, expected = entry
+              URL = "https://thermoyar.ir" + path + "?__release_check=271022d3"
+              try:
+                  req = urllib.request.Request(URL, headers={"Accept-Encoding":"identity","Cache-Control":"no-cache"})
+                  with urllib.request.build_opener(NoRedirect()).open(req, timeout=9) as r:
+                      if r.status != 200 or "noindex" in r.headers.get("X-Robots-Tag","").lower():
+                          return path, False
+                      return path, hashlib.sha256(r.read(2_000_001)).hexdigest() == expected
+              except (OSError, ValueError):
+                  return path, False
+
+          for run in range(4):
+              if run:
+                  time.sleep(6)
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  results = dict(pool.map(check, hashes.items()))
+              if all(results.values()):
+                  print("Verified: all 8 live responses match the approved package.")
+                  break
+          else:
+              print("Traffic change was verified by Cloudflare; public content check incomplete for:", ", ".join(k for k,v in results.items() if not v))
+              sys.exit(1)
+          PY
