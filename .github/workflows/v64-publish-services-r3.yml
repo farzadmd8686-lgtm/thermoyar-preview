@@ -1,0 +1,12 @@
+name: ThermoYar | Publish services only (R3)
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  select-production:
+    runs-on: ubuntu-latest
+    steps:
+      - name: No deployment from default branch
+        run: |
+          echo "This entry is for workflow discovery only. Use the production branch for the reviewed service-only release."
+          exit 1
