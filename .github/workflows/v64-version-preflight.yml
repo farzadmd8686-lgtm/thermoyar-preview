@@ -1,0 +1,97 @@
+name: V64 version preflight (GET only)
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  inspect-v64:
+    if: github.ref == 'refs/heads/production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment:
+      name: thermoyar-production
+      deployment: false
+    steps:
+      - name: Inspect active version without writing
+        shell: bash
+        env:
+          CF_EDITOR: ${{ secrets.FARZAD }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.request, uuid
+          
+          account = os.environ.get("CF_ACCOUNT", "").strip()
+          token = os.environ.get("CF_EDITOR", "").strip()
+          if not token or not re.fullmatch(r"[a-fA-F0-9]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
+              sys.exit("Missing or unusable Cloudflare credentials in the selected environment.")
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          
+          opener = urllib.request.build_opener(NoRedirect())
+          base = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/"
+          worker_name = "thermoyar-v64-release"
+          worker_path = f"workers/{worker_name}"
+          
+          def get(path, label):
+              req = urllib.request.Request(base + path, method="GET", headers={
+                  "Authorization": "Bearer " + token,
+                  "Accept": "application/json",
+              })
+              try:
+                  with opener.open(req, timeout=20) as res:
+                      data = res.read(12_000_001)
+                      if len(data) > 12_000_000:
+                          sys.exit(label + ": response exceeded the inspection limit.")
+                      payload = json.loads(data)
+              except urllib.error.HTTPError as error:
+                  sys.exit(f"{label}: Cloudflare HTTP {error.code}. No response body logged.")
+              except (OSError, ValueError):
+                  sys.exit(label + ": could not read JSON.")
+              if not isinstance(payload, dict) or payload.get("success") is not True or not isinstance(payload.get("result"), dict):
+                  sys.exit(label + ": unexpected response format.")
+              return payload["result"]
+          
+          worker = get(worker_path, "Target Worker")
+          if worker.get("name") != worker_name:
+              sys.exit("Worker identity was not confirmed.")
+          subdomain = worker.get("subdomain")
+          if not isinstance(subdomain, dict):
+              subdomain = {}
+          if type(subdomain.get("previews_enabled")) is bool:
+              preview_state = "enabled" if subdomain["previews_enabled"] else "disabled"
+          else:
+              preview_state = "not confirmed"
+          print("Public Version URL setting: " + preview_state)
+          
+          deployments = get(f"scripts/{worker_name}/deployments", "Active traffic").get("deployments")
+          if not isinstance(deployments, list) or not deployments or not isinstance(deployments[0], dict):
+              sys.exit("Current deployment was not confirmed.")
+          versions = deployments[0].get("versions")
+          if not isinstance(versions, list) or len(versions) != 1 or not isinstance(versions[0], dict) or versions[0].get("percentage") != 100:
+              sys.exit("The current Worker is not serving 100% from one version.")
+          try:
+              active = str(uuid.UUID(versions[0].get("version_id", "")))
+          except (AttributeError, TypeError, ValueError):
+              sys.exit("Active version ID could not be validated.")
+          if not active.startswith("013cc272"):
+              sys.exit("Active version changed since the previous check.")
+          print("Previously observed version still receives 100% of traffic.")
+          
+          version = get(worker_path + "/versions/" + active + "?include=modules", "Active version content")
+          if version.get("id") != active:
+              sys.exit("Active version content does not match the deployment.")
+          modules = version.get("modules")
+          if isinstance(modules, list):
+              print("Returned modules:", len(modules))
+          else:
+              print("Returned modules: not confirmed")
+          assets = version.get("assets")
+          if not isinstance(assets, dict):
+              assets = {}
+          digest = assets.get("asset_manifest_sha256")
+          print("Version reports an asset-manifest SHA-256:", "yes" if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest) else "not confirmed")
+          print("Read-only inspection finished. No content, credentials, or raw responses were logged. No changes were made.")
+          PY
