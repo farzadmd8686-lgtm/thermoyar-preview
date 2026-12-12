@@ -1,0 +1,73 @@
+name: V64 access check (read only, no deploy)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check-v64-access:
+    if: github.ref == 'refs/heads/production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment:
+      name: thermoyar-production
+      deployment: false
+    steps:
+      - name: Read current deployments and settings (no changes)
+        shell: bash
+        env:
+          CF_ACCESS_TOKEN: ${{ secrets.CLOUDFLARE_PRODUCTION_API_TOKEN }}
+          CF_ACCESS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.request
+
+          account = os.environ.get("CF_ACCESS_ACCOUNT", "").strip()
+          token = os.environ.get("CF_ACCESS_TOKEN", "").strip()
+          if not account or not token:
+              sys.exit("Not checked: one or both existing Cloudflare configuration secrets are unavailable to this job.")
+          if not re.fullmatch(r"[a-fA-F0-9]{32}", account) or "\r" in token or "\n" in token:
+              sys.exit("Not checked: Cloudflare configuration has an unexpected format.")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+          base = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/thermoyar-v64-release/"
+          outcomes = {}
+          for label in ("deployments", "settings"):
+              try:
+                  request = urllib.request.Request(base + label, method="GET", headers={
+                      "Authorization": "Bearer " + token,
+                      "Accept": "application/json",
+                  })
+                  with opener.open(request, timeout=15) as response:
+                      payload = json.load(response)
+                  if not isinstance(payload, dict) or payload.get("success") is not True:
+                      print(f"{label}: Cloudflare did not confirm success.")
+                      continue
+                  outcomes[label] = payload.get("result")
+                  print(f"{label}: read access verified.")
+              except urllib.error.HTTPError as error:
+                  print(f"{label}: Cloudflare returned HTTP {error.code}.")
+              except (OSError, ValueError):
+                  print(f"{label}: read failed without a usable API response.")
+          if set(outcomes) != {"deployments", "settings"}:
+              sys.exit("Read access could not be verified. No changes were made.")
+          result = outcomes["deployments"]
+          deployments = result.get("deployments", []) if isinstance(result, dict) else []
+          if not deployments:
+              sys.exit("The deployment response did not contain a current deployment. No changes were made.")
+          versions = deployments[0].get("versions", [])
+          matched = any(
+              str(v.get("version_id", "")).startswith("013cc272") and v.get("percentage") == 100
+              for v in versions
+          )
+          print("Previously observed active version still matches: " + ("yes" if matched else "no"))
+          if not matched:
+              sys.exit("Active version needs to be rechecked before any release.")
+          print("Read-only verification complete; write access was not tested. No site changes.")
+          PY
