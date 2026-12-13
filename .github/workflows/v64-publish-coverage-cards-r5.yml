@@ -1,0 +1,11 @@
+name: ThermoYar | Publish coverage and guide cards (R5)
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  select-production:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo 'Nothing deployed. Select the production branch to run the protected release.'
+          exit 1
